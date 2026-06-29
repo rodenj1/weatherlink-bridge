@@ -67,7 +67,7 @@ All configuration is via environment variables (or a `.env` file in the working 
 | `WUNDERGROUND__STATION_ID` | No | `""` | WU PWS station ID (e.g. `KCASANDI123`) |
 | `WUNDERGROUND__PASSWORD` | No | `""` | WU station key / password |
 | `WINDY__ENABLED` | No | `false` | Enable Windy publishing |
-| `WINDY__STATION_ID` | No | `""` | Windy station ID (numeric) |
+| `WINDY__STATION_ID` | No | `""` | Windy station ID (string, from My Stations) |
 | `WINDY__PASSWORD` | No | `""` | Windy station password (see note below) |
 | `UPDATE_INTERVAL_MINS` | No | `5` | Poll interval in minutes (minimum 5) |
 | `METRICS_PORT` | No | `8080` | TCP port for Prometheus `/metrics` |
@@ -219,6 +219,19 @@ uv run mypy src
 uv run pre-commit install
 uv run pre-commit run --all-files
 ```
+
+---
+
+## Updating & Releasing
+
+The full lifecycle — routine changes, versioning, and how the Docker image and
+PyPI package get published — is documented in
+**[docs/release-process.md](docs/release-process.md)**.
+
+In short:
+- **Merge to `main`** → CI republishes `ghcr.io/rodenj1/weatherlink-bridge:latest`.
+- **Publish a `vX.Y.Z` GitHub Release** → PyPI (via OIDC Trusted Publishing) +
+  versioned image tags (`:X.Y.Z`, `:X.Y`).
 
 ---
 
