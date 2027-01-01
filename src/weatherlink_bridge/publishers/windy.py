@@ -16,7 +16,7 @@ Key implementation notes:
     request when it repeats; a 409 "already received" is also mapped to
     ``DUPLICATE`` (covers the first cycle after a restart).
   * On HTTP 429 the response body carries ``retry_after`` (RFC-3339); this
-    publisher sets ``_skip_until`` and returns False without raising, so other
+    publisher sets ``_skip_until`` and returns ``PublishResult.FAILURE`` without raising, so other
     publishers continue unaffected (ADR 0007).
 """
 
@@ -67,9 +67,11 @@ class WindyPublisher(BasePublisher):
         self._client = client
         self._mapper = mapper
         self._skip_until: datetime | None = None
-        # Timestamp of the last observation Windy accepted (HTTP 2xx).  Windy
-        # rejects a repeat of the same ``time`` with 409, so we skip it locally.
-        self._last_accepted: datetime | None = None
+        # Timestamp of the last observation Windy is known to have: set after a
+        # 2xx, or after a 409 "already received".  Never set on a failure, so
+        # failed observations are retried.  Windy rejects a repeat of the same
+        # ``time`` with 409, so an identical observation is skipped locally.
+        self._last_known_timestamp: datetime | None = None
 
     async def publish(self, observation: WeatherObservation) -> PublishResult:
         """Publish a weather observation to Windy.
@@ -100,7 +102,7 @@ class WindyPublisher(BasePublisher):
             )
             return PublishResult.SKIPPED
 
-        if observation.timestamp == self._last_accepted:
+        if observation.timestamp == self._last_known_timestamp:
             log.info(
                 "windy_duplicate_skipped",
                 station_id=self._settings.station_id,
@@ -139,9 +141,9 @@ class WindyPublisher(BasePublisher):
 
         if resp.status_code == 409 and _DUPLICATE_MARKER in resp.text.lower():
             # Windy already has this observation (e.g. first cycle after a
-            # restart, before _last_accepted is known).  Remember it so the
+            # restart, before _last_known_timestamp is known).  Remember it so the
             # next identical observation is skipped without a request.
-            self._last_accepted = observation.timestamp
+            self._last_known_timestamp = observation.timestamp
             log.info(
                 "windy_duplicate_rejected",
                 station_id=self._settings.station_id,
@@ -162,7 +164,7 @@ class WindyPublisher(BasePublisher):
                 details=f"{exc.response.status_code} {exc.response.reason_phrase}",
             ) from exc
 
-        self._last_accepted = observation.timestamp
+        self._last_known_timestamp = observation.timestamp
         log.info("windy_published", station_id=self._settings.station_id)
         return PublishResult.SUCCESS
 

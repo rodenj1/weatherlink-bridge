@@ -106,8 +106,8 @@ async def run_collection_cycle(
       nothing was lost.
     * All publishers returned hard ``FAILURE`` (zero successes, duplicates or
       skips) → ``"error"``.
-    * Any other mix — including all-``SKIPPED``, or success+skip, or
-      success+failure — → ``"partial"``.
+    * Any other mix — including all-``SKIPPED``, success+skip,
+      success+failure, duplicate+skip or duplicate+failure — → ``"partial"``.
 
     Liveness semantics: ``last_successful_cycle_timestamp`` is set right after
     every **successful fetch**, regardless of publisher outcomes.  Publisher
@@ -216,7 +216,8 @@ async def run_collection_cycle(
     # --- Determine cycle status ---------------------------------------------
     # all SUCCESS or DUPLICATE → "success"
     # all hard-failed (zero successes, duplicates or skips) → "error"
-    # everything else (any mix, all-skipped, success+skip, success+fail) → "partial"
+    # everything else (any mix incl. all-skipped, or success/duplicate with a
+    # skip or failure) → "partial"
     if success_count + duplicate_count == len(publishers):
         cycle_status = "success"
     elif success_count == 0 and duplicate_count == 0 and skip_count == 0:

@@ -607,3 +607,50 @@ async def test_409_duplicate_then_same_observation_makes_no_request() -> None:
     assert first == PublishResult.DUPLICATE
     assert second == PublishResult.DUPLICATE
     assert route.call_count == 1
+
+
+@respx.mock
+async def test_non_409_client_error_still_raises() -> None:
+    """Other 4xx responses (e.g. 400) remain hard failures."""
+    respx.get(_WINDY_URL).mock(return_value=httpx.Response(400, text="bad request"))
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+
+
+@respx.mock
+async def test_network_error_does_not_mark_observation_as_sent() -> None:
+    """After a network failure, the same observation is sent again next call."""
+    route = respx.get(_WINDY_URL).mock(
+        side_effect=[httpx.ConnectError("boom"), httpx.Response(200, text="")]
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+        retry = await publisher.publish(_obs())
+
+    assert retry == PublishResult.SUCCESS
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_429_does_not_mark_observation_as_sent() -> None:
+    """After a 429 backoff expires, the same observation is sent, not deduped."""
+    past = datetime(2000, 1, 1, tzinfo=UTC)
+    body = json.dumps({"retry_after": past.strftime("%Y-%m-%dT%H:%M:%S.000Z")})
+    route = respx.get(_WINDY_URL).mock(
+        side_effect=[httpx.Response(429, text=body), httpx.Response(200, text="")]
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        first = await publisher.publish(_obs())
+        retry = await publisher.publish(_obs())
+
+    assert first == PublishResult.FAILURE
+    assert retry == PublishResult.SUCCESS
+    assert route.call_count == 2
