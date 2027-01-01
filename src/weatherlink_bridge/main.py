@@ -101,11 +101,13 @@ async def run_collection_cycle(
     * Fetch failed (``CollectorError``) → ``"error"``.  Liveness timestamp
       is **not** advanced.
     * No publishers configured → ``"success"``.
-    * All publishers returned ``SUCCESS`` → ``"success"``.
-    * All publishers returned hard ``FAILURE`` (zero successes, zero skips)
-      → ``"error"``.
-    * Any other mix — including all-``SKIPPED``, or success+skip, or
-      success+failure — → ``"partial"``.
+    * All publishers returned ``SUCCESS`` or ``DUPLICATE`` → ``"success"``.
+      A duplicate means the remote service already has this observation, so
+      nothing was lost.
+    * All publishers returned hard ``FAILURE`` (zero successes, duplicates or
+      skips) → ``"error"``.
+    * Any other mix — including all-``SKIPPED``, success+skip,
+      success+failure, duplicate+skip or duplicate+failure — → ``"partial"``.
 
     Liveness semantics: ``last_successful_cycle_timestamp`` is set right after
     every **successful fetch**, regardless of publisher outcomes.  Publisher
@@ -114,7 +116,8 @@ async def run_collection_cycle(
     ``CollectorError`` fetch-failure path.
 
     Skipped publishers (ADR 0007 backoff) are recorded with
-    ``status="skipped"`` in ``publish_total``.
+    ``status="skipped"`` in ``publish_total``; duplicates with
+    ``status="duplicate"``.
 
     Args:
         collector: A collector implementing ``async fetch() -> WeatherObservation``.
@@ -168,6 +171,7 @@ async def run_collection_cycle(
     success_count = 0
     failure_count = 0
     skip_count = 0
+    duplicate_count = 0
     for publisher in publishers:
         pub_start = time.monotonic()
         try:
@@ -182,6 +186,10 @@ async def run_collection_cycle(
                     publisher=publisher.name,
                     duration_ms=round(pub_elapsed_ms, 1),
                 )
+            elif result == PublishResult.DUPLICATE:
+                duplicate_count += 1
+                publish_total.labels(publisher=publisher.name, status="duplicate").inc()
+                log.info("publish_duplicate", publisher=publisher.name)
             elif result == PublishResult.SKIPPED:
                 skip_count += 1
                 publish_total.labels(publisher=publisher.name, status="skipped").inc()
@@ -206,12 +214,13 @@ async def run_collection_cycle(
             )
 
     # --- Determine cycle status ---------------------------------------------
-    # all SUCCESS → "success"
-    # all hard-failed (zero successes, zero skips) → "error"
-    # everything else (any mix, all-skipped, success+skip, success+fail) → "partial"
-    if success_count == len(publishers):
+    # all SUCCESS or DUPLICATE → "success"
+    # all hard-failed (zero successes, duplicates or skips) → "error"
+    # everything else (any mix incl. all-skipped, or success/duplicate with a
+    # skip or failure) → "partial"
+    if success_count + duplicate_count == len(publishers):
         cycle_status = "success"
-    elif success_count == 0 and skip_count == 0:
+    elif success_count == 0 and duplicate_count == 0 and skip_count == 0:
         cycle_status = "error"
     else:
         cycle_status = "partial"
@@ -226,6 +235,7 @@ async def run_collection_cycle(
         success_count=success_count,
         failure_count=failure_count,
         skip_count=skip_count,
+        duplicate_count=duplicate_count,
         total_publishers=len(publishers),
         duration_ms=round(elapsed * 1000, 1),
     )

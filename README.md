@@ -159,7 +159,7 @@ The service exposes Prometheus metrics at `http://<host>:8080/metrics`.
 |---|---|---|
 | `wl_fetch_total` | Counter | WeatherLink fetch attempts (`status=success\|error`) |
 | `wl_fetch_duration_seconds` | Histogram | WeatherLink API latency |
-| `publish_total` | Counter | Publisher attempts (`publisher=wu\|windy`, `status=success\|failure\|skipped`) |
+| `publish_total` | Counter | Publisher attempts (`publisher=wu\|windy`, `status=success\|failure\|skipped\|duplicate`) |
 | `publish_duration_seconds` | Histogram | Publisher call latency |
 | `collection_run_total` | Counter | Full cycle outcomes (`status=success\|partial\|error`) |
 | `collection_run_duration_seconds` | Histogram | Full cycle duration |

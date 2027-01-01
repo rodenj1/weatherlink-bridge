@@ -11,6 +11,7 @@ import httpx
 import pytest
 import respx
 
+from weatherlink_bridge.exceptions import PublisherError
 from weatherlink_bridge.mapping.mapper import FieldMapper
 from weatherlink_bridge.models.observation import WeatherObservation
 from weatherlink_bridge.publishers.base import PublishResult
@@ -489,3 +490,167 @@ async def test_429_retry_after_offset_timezone_format() -> None:
     assert publisher._skip_until.tzinfo is not None
     # Must be close to the future datetime in the response (within 60 seconds)
     assert abs((publisher._skip_until - future).total_seconds()) < 60
+
+
+# ---------------------------------------------------------------------------
+# Duplicate observations (issue #1)
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+async def test_same_timestamp_twice_returns_duplicate_without_second_request() -> None:
+    """Re-publishing an already-accepted observation returns DUPLICATE, no HTTP call."""
+    route = respx.get(_WINDY_URL).mock(return_value=httpx.Response(200, text=""))
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        first = await publisher.publish(_obs())
+        second = await publisher.publish(_obs())
+
+    assert first == PublishResult.SUCCESS
+    assert second == PublishResult.DUPLICATE
+    assert route.call_count == 1
+
+
+_WINDY_DUPLICATE_BODY = json.dumps(
+    {
+        "message": "This observation was already received. "
+        "Duplicate submissions are not allowed.",
+        "error": "Conflict",
+    }
+)
+
+
+@respx.mock
+async def test_409_already_received_returns_duplicate() -> None:
+    """Windy's 409 'already received' (e.g. first cycle after restart) → DUPLICATE."""
+    respx.get(_WINDY_URL).mock(
+        return_value=httpx.Response(
+            409,
+            text=_WINDY_DUPLICATE_BODY,
+            headers={"content-type": "application/json"},
+        )
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        result = await publisher.publish(_obs())
+
+    assert result == PublishResult.DUPLICATE
+
+
+def _obs_at(ts: datetime) -> WeatherObservation:
+    """Observation like ``_obs()`` but with a specific observation timestamp."""
+    return WeatherObservation(timestamp=ts, station_id=12345, temp_out_f=67.6)
+
+
+@respx.mock
+async def test_newer_timestamp_after_duplicate_is_published() -> None:
+    """A new observation time after a duplicate is sent to Windy normally."""
+    route = respx.get(_WINDY_URL).mock(return_value=httpx.Response(200, text=""))
+    later = _FIXED_TIMESTAMP + timedelta(minutes=5)
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        await publisher.publish(_obs_at(_FIXED_TIMESTAMP))
+        duplicate = await publisher.publish(_obs_at(_FIXED_TIMESTAMP))
+        newer = await publisher.publish(_obs_at(later))
+
+    assert duplicate == PublishResult.DUPLICATE
+    assert newer == PublishResult.SUCCESS
+    assert route.call_count == 2
+    assert route.calls[-1].request.url.params["time"] == "2026-06-17T12:05:00Z"
+
+
+@respx.mock
+async def test_failed_publish_does_not_mark_observation_as_sent() -> None:
+    """After a 5xx, the same observation is retried on the next call, not skipped."""
+    route = respx.get(_WINDY_URL).mock(
+        side_effect=[httpx.Response(503, text="busy"), httpx.Response(200, text="")]
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+        retry = await publisher.publish(_obs())
+
+    assert retry == PublishResult.SUCCESS
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_409_without_duplicate_message_still_raises() -> None:
+    """A 409 that is not Windy's 'already received' remains a hard failure."""
+    respx.get(_WINDY_URL).mock(
+        return_value=httpx.Response(409, text='{"message":"Station is disabled"}')
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+
+
+@respx.mock
+async def test_409_duplicate_then_same_observation_makes_no_request() -> None:
+    """After Windy reports 'already received', the same observation isn't resent."""
+    route = respx.get(_WINDY_URL).mock(
+        return_value=httpx.Response(409, text=_WINDY_DUPLICATE_BODY)
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        first = await publisher.publish(_obs())
+        second = await publisher.publish(_obs())
+
+    assert first == PublishResult.DUPLICATE
+    assert second == PublishResult.DUPLICATE
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_non_409_client_error_still_raises() -> None:
+    """Other 4xx responses (e.g. 400) remain hard failures."""
+    respx.get(_WINDY_URL).mock(return_value=httpx.Response(400, text="bad request"))
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+
+
+@respx.mock
+async def test_network_error_does_not_mark_observation_as_sent() -> None:
+    """After a network failure, the same observation is sent again next call."""
+    route = respx.get(_WINDY_URL).mock(
+        side_effect=[httpx.ConnectError("boom"), httpx.Response(200, text="")]
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        with pytest.raises(PublisherError):
+            await publisher.publish(_obs())
+        retry = await publisher.publish(_obs())
+
+    assert retry == PublishResult.SUCCESS
+    assert route.call_count == 2
+
+
+@respx.mock
+async def test_429_does_not_mark_observation_as_sent() -> None:
+    """After a 429 backoff expires, the same observation is sent, not deduped."""
+    past = datetime(2000, 1, 1, tzinfo=UTC)
+    body = json.dumps({"retry_after": past.strftime("%Y-%m-%dT%H:%M:%S.000Z")})
+    route = respx.get(_WINDY_URL).mock(
+        side_effect=[httpx.Response(429, text=body), httpx.Response(200, text="")]
+    )
+
+    async with httpx.AsyncClient() as client:
+        publisher = _make_publisher(client)
+        first = await publisher.publish(_obs())
+        retry = await publisher.publish(_obs())
+
+    assert first == PublishResult.FAILURE
+    assert retry == PublishResult.SUCCESS
+    assert route.call_count == 2

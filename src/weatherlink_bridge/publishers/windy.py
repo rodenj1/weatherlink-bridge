@@ -10,8 +10,13 @@ Key implementation notes:
     out of the request URL (which httpx embeds in exceptions and logs).
   * ``id`` and ``time`` remain plain query parameters (not secret).
   * Windy v2 endpoint uses proper HTTP status codes; 200 = accepted.
+  * Windy rejects a repeat of an observation ``time`` it already has with
+    HTTP 409 "already received".  The publisher remembers the last accepted
+    observation timestamp and returns ``PublishResult.DUPLICATE`` without a
+    request when it repeats; a 409 "already received" is also mapped to
+    ``DUPLICATE`` (covers the first cycle after a restart).
   * On HTTP 429 the response body carries ``retry_after`` (RFC-3339); this
-    publisher sets ``_skip_until`` and returns False without raising, so other
+    publisher sets ``_skip_until`` and returns ``PublishResult.FAILURE`` without raising, so other
     publishers continue unaffected (ADR 0007).
 """
 
@@ -36,6 +41,10 @@ _WINDY_UPDATE_URL = "https://stations.windy.com/api/v2/observation/update"
 
 _BACKOFF_DEFAULT_MINUTES = 5
 
+# Windy answers HTTP 409 with this phrase in the body when it already has an
+# observation for the submitted ``time``.
+_DUPLICATE_MARKER = "already received"
+
 
 class WindyPublisher(BasePublisher):
     """Publishes weather observations to Windy via the v2 native metric endpoint.
@@ -58,6 +67,11 @@ class WindyPublisher(BasePublisher):
         self._client = client
         self._mapper = mapper
         self._skip_until: datetime | None = None
+        # Timestamp of the last observation Windy is known to have: set after a
+        # 2xx, or after a 409 "already received".  Never set on a failure, so
+        # failed observations are retried.  Windy rejects a repeat of the same
+        # ``time`` with 409, so an identical observation is skipped locally.
+        self._last_known_timestamp: datetime | None = None
 
     async def publish(self, observation: WeatherObservation) -> PublishResult:
         """Publish a weather observation to Windy.
@@ -71,8 +85,11 @@ class WindyPublisher(BasePublisher):
 
         Returns:
             ``PublishResult.SUCCESS`` if Windy accepted the observation (HTTP
-            2xx); ``PublishResult.SKIPPED`` if the 429 backoff window is still
-            active (ADR 0007); ``PublishResult.FAILURE`` on a rejected request.
+            2xx); ``PublishResult.DUPLICATE`` if Windy already has an
+            observation with this timestamp (detected locally, or via Windy's
+            409 "already received"); ``PublishResult.SKIPPED`` if the 429
+            backoff window is still active (ADR 0007);
+            ``PublishResult.FAILURE`` on a rejected request.
 
         Raises:
             PublisherError: On unexpected HTTP errors or network failures.
@@ -84,6 +101,14 @@ class WindyPublisher(BasePublisher):
                 skip_until=self._skip_until.isoformat(),
             )
             return PublishResult.SKIPPED
+
+        if observation.timestamp == self._last_known_timestamp:
+            log.info(
+                "windy_duplicate_skipped",
+                station_id=self._settings.station_id,
+                observation_time=observation.timestamp.isoformat(),
+            )
+            return PublishResult.DUPLICATE
 
         params = self._mapper.map(observation)
         # id must be a string (Glossary — Windy station id).
@@ -114,6 +139,18 @@ class WindyPublisher(BasePublisher):
             )
             return PublishResult.FAILURE
 
+        if resp.status_code == 409 and _DUPLICATE_MARKER in resp.text.lower():
+            # Windy already has this observation (e.g. first cycle after a
+            # restart, before _last_known_timestamp is known).  Remember it so the
+            # next identical observation is skipped without a request.
+            self._last_known_timestamp = observation.timestamp
+            log.info(
+                "windy_duplicate_rejected",
+                station_id=self._settings.station_id,
+                observation_time=observation.timestamp.isoformat(),
+            )
+            return PublishResult.DUPLICATE
+
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -127,6 +164,7 @@ class WindyPublisher(BasePublisher):
                 details=f"{exc.response.status_code} {exc.response.reason_phrase}",
             ) from exc
 
+        self._last_known_timestamp = observation.timestamp
         log.info("windy_published", station_id=self._settings.station_id)
         return PublishResult.SUCCESS
 
