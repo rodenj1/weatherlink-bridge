@@ -89,6 +89,35 @@ jobs:
       - name: pytest
         run: uv run pytest
 
+  # PRs: build the image (amd64, no push) and import the app inside it, so a
+  # builder/runtime Python mismatch in the Dockerfile fails before merge.
+  docker-smoke:
+    name: Build image (smoke, no push)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Build image
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: weatherlink-bridge:smoke
+          cache-from: type=gha
+
+      - name: Import app and compiled deps inside the image
+        run: |
+          docker run --rm --entrypoint python weatherlink-bridge:smoke -c \
+            "import sys, pydantic_core, weatherlink_bridge.main; print(sys.version)"
+
   docker:
     name: Build & push image
     needs:
