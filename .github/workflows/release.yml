@@ -185,6 +185,21 @@ jobs:
       - name: Validate distribution with twine
         run: uvx twine check --strict dist/*
 
+      # PyPI will reject sdists with GNU-style tar headers (pax required).
+      # uv_build <0.14 emitted GNU headers; fail here rather than at upload.
+      - name: Verify sdist uses POSIX/pax tar format
+        run: |
+          python3 - <<'EOF'
+          import glob, gzip, sys
+          for path in glob.glob("dist/*.tar.gz"):
+              with gzip.open(path) as fh:
+                  header = fh.read(512)
+              magic = header[257:265]
+              print(f"{path}: {magic!r}")
+              if magic != b"ustar\x0000":
+                  sys.exit(f"{path} is not POSIX/pax tar (magic {magic!r})")
+          EOF
+
       - name: Confirm version in built artifacts
         env:
           EXPECTED: ${{ needs.verify-version.outputs.version }}
