@@ -17,11 +17,15 @@ class PublishResult(Enum):
     * ``FAILURE`` — observation was rejected or a non-retriable error occurred.
     * ``SKIPPED`` — publisher chose not to attempt the request (e.g. 429 backoff
       window still active per ADR 0007).
+    * ``DUPLICATE`` — the remote service already has this observation (same
+      observation timestamp), so there was nothing new to send.  Counts as a
+      success for cycle status.
     """
 
     SUCCESS = "success"
     FAILURE = "failure"
     SKIPPED = "skipped"
+    DUPLICATE = "duplicate"
 
 
 class BasePublisher(ABC):

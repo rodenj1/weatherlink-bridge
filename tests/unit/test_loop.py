@@ -705,6 +705,100 @@ def test_main_import_does_not_cause_duplicate_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Duplicate observations (issue #1)
+# ---------------------------------------------------------------------------
+
+
+async def test_success_plus_duplicate_cycle_is_success() -> None:
+    """A publisher that already has the observation counts as success for the cycle."""
+    publishers = [
+        _StubPublisher(result=PublishResult.SUCCESS),
+        _StubPublisher(result=PublishResult.DUPLICATE),
+    ]
+    result = await run_collection_cycle(_StubCollector(), publishers)
+    assert result == "success"
+
+
+async def test_duplicate_increments_publish_total_duplicate_only() -> None:
+    """DUPLICATE is recorded as publish_total{status='duplicate'}, not failure/skipped."""
+    from weatherlink_bridge.metrics import publish_total
+
+    class _DupPub(_StubPublisher):
+        name = "duplicate_named_pub"
+
+    def _value(status: str) -> float:
+        return _counter_value(
+            publish_total.labels(publisher="duplicate_named_pub", status=status)
+        )
+
+    before = {s: _value(s) for s in ("duplicate", "success", "failure", "skipped")}
+    await run_collection_cycle(
+        _StubCollector(), [_DupPub(result=PublishResult.DUPLICATE)]
+    )
+
+    assert _value("duplicate") == before["duplicate"] + 1
+    assert _value("success") == before["success"]
+    assert _value("failure") == before["failure"]
+    assert _value("skipped") == before["skipped"]
+
+
+async def test_duplicate_logs_no_publish_error_and_reports_duplicate_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A duplicate is logged at info, never as publish_error; cycle log counts it."""
+    import weatherlink_bridge.main as main_module
+
+    # structlog is configured with cache_logger_on_first_use=True elsewhere in
+    # the suite, so structlog.testing.capture_logs() can't intercept reliably.
+    # Record log calls by swapping the module logger instead.
+    logs: list[dict[str, Any]] = []
+
+    class _RecordingLog:
+        def __getattr__(self, level: str) -> Any:
+            def _record(event: str, **kw: Any) -> None:
+                logs.append({"event": event, "log_level": level, **kw})
+
+            return _record
+
+    monkeypatch.setattr(main_module, "log", _RecordingLog())
+
+    publishers = [
+        _StubPublisher(result=PublishResult.SUCCESS),
+        _StubPublisher(result=PublishResult.DUPLICATE),
+    ]
+    await run_collection_cycle(_StubCollector(), publishers)
+
+    events = [entry["event"] for entry in logs]
+    assert "publish_error" not in events
+    assert "publish_returned_failure" not in events
+    duplicate_logs = [e for e in logs if e["event"] == "publish_duplicate"]
+    assert len(duplicate_logs) == 1
+    assert duplicate_logs[0]["log_level"] == "info"
+    (cycle,) = [e for e in logs if e["event"] == "collection_cycle_complete"]
+    assert cycle["status"] == "success"
+    assert cycle["duplicate_count"] == 1
+    assert cycle["success_count"] == 1
+
+
+async def test_all_duplicate_cycle_is_success() -> None:
+    """Every publisher already has the observation → nothing failed → 'success'."""
+    publishers = [
+        _StubPublisher(result=PublishResult.DUPLICATE),
+        _StubPublisher(result=PublishResult.DUPLICATE),
+    ]
+    assert await run_collection_cycle(_StubCollector(), publishers) == "success"
+
+
+async def test_duplicate_plus_failure_is_partial() -> None:
+    """A real failure alongside a duplicate still makes the cycle 'partial'."""
+    publishers = [
+        _StubPublisher(result=PublishResult.DUPLICATE),
+        _StubPublisher(raises=True),
+    ]
+    assert await run_collection_cycle(_StubCollector(), publishers) == "partial"
+
+
+# ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------
 

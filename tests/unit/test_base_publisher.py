@@ -59,3 +59,4 @@ def test_publish_result_values() -> None:
     assert PublishResult.SUCCESS.value == "success"
     assert PublishResult.FAILURE.value == "failure"
     assert PublishResult.SKIPPED.value == "skipped"
+    assert PublishResult.DUPLICATE.value == "duplicate"

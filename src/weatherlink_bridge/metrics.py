@@ -50,7 +50,7 @@ wl_fetch_duration_seconds: Histogram = Histogram(
 publish_total: Counter = Counter(
     "publish_total",
     "Total publisher attempts, labelled by publisher name and outcome.",
-    ["publisher", "status"],  # status: success | failure | skipped
+    ["publisher", "status"],  # status: success | failure | skipped | duplicate
 )
 
 publish_duration_seconds: Histogram = Histogram(
